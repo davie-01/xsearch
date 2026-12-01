@@ -15,6 +15,9 @@ struct JournalOp: Equatable {
         /// holds every file concerned (inside the name scope): their files are decided again,
         /// nothing is listed. `path`: JSON array of absolute folder paths.
         case content = 4
+        /// Drop live rows whose parent is gone, with their subtrees (`orphanRoots`). Queued
+        /// once for catalogs from versions that could leave them; older versions skip it.
+        case orphans = 5
     }
     var jseq: Int64
     var kind: Kind
@@ -404,5 +407,61 @@ final class FileCatalog {
         let u = try db.prepare("UPDATE files SET deleted = 1, change_seq = ? WHERE id = ?")
         for i in ids { try u.bind(seq, i).run(); u.reset() }
         return ids
+    }
+
+    /// A device number only says nothing else about the entry changed: stored without a new
+    /// change sequence (it is not part of the name record) and without content work.
+    func setDevice(_ id: Int64, _ dev: Int64) throws {
+        try db.prepare("UPDATE files SET dev = ? WHERE id = ?").bind(dev, id).run()
+    }
+
+    /// Device numbers are handed out when a volume is mounted and change across restarts
+    /// (the data volume was 0x100000e, then 0x100000d). Rows keep the number they were listed
+    /// with, so after a restart every stored one can name another volume or none. For each
+    /// stored number, entries that still exist on disk with the same inode say what it is now;
+    /// rows move together (swaps included), without a new change sequence. Returns the number
+    /// of device ids rewritten.
+    @discardableResult
+    func remapDevices(samples: Int = 24) throws -> Int {
+        var devs: [Int64] = []
+        let d = try db.prepare("SELECT DISTINCT dev FROM files WHERE deleted = 0")
+        while try d.step() { devs.append(d.int(0)) }
+        var map: [Int64: Int64] = [:]
+        for dev in devs {
+            var rows: [(Int64, Int64)] = []
+            let s = try db.prepare("SELECT id, ino FROM files WHERE dev = ? AND deleted = 0 ORDER BY id DESC LIMIT ?").bind(dev, Int64(samples))
+            while try s.step() { rows.append((s.int(0), s.int(1))) }
+            var votes: [Int64: Int] = [:]
+            for (id, ino) in rows {
+                guard let path = try path(of: id), case .success(let e) = DiskLister.stat(path), e.ino == ino else { continue }
+                votes[e.dev, default: 0] += 1
+            }
+            // Only an unambiguous answer: entries of one stored volume found on two others
+            // means the inodes matched by chance.
+            guard votes.count == 1, let (now, _) = votes.first, now != dev else { continue }
+            map[dev] = now
+        }
+        guard !map.isEmpty else { return 0 }
+        try db.transaction {
+            // Through values outside dev_t's 32 bits, so a swap (A→B while B→A) cannot merge
+            // the two volumes.
+            let staged: Int64 = 1 << 40
+            let move = try db.prepare("UPDATE files SET dev = ? WHERE dev = ?")
+            for (old, new) in map { try move.bind(new + staged, old).run(); move.reset() }
+            try db.prepare("UPDATE files SET dev = dev - ? WHERE dev >= ?").bind(staged, staged / 2).run()
+        }
+        return map.count
+    }
+
+    /// Live rows whose parent is gone: once left by a directory replaced while a listing below it
+    /// was still being applied. Each one heads a subtree nothing can reach.
+    func orphanRoots() throws -> [Int64] {
+        let s = try db.prepare("""
+            SELECT f.id FROM files f WHERE f.deleted = 0 AND f.parent_id <> 0
+              AND NOT EXISTS (SELECT 1 FROM files p WHERE p.id = f.parent_id AND p.deleted = 0)
+            """)
+        var out: [Int64] = []
+        while try s.step() { out.append(s.int(0)) }
+        return out
     }
 }

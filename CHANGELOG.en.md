@@ -4,6 +4,13 @@
 
 User-facing changes, newest version first. Versions follow `major.minor.patch`.
 
+## Unreleased
+
+### Improved
+
+- Restarting the Mac no longer rebuilds the whole index: macOS can give a disk another device number at each boot, and XSearch took every folder for a new one, rewriting the file name index and queuing every content file for extraction again, with the CPU busy for a long time. Device numbers are now matched to the files on disk at launch, so after a restart only changed files are checked again.
+- When a folder was deleted and recreated (or taken for recreated after a restart) while folders inside it were being processed, their entries could be left behind where nothing reached them. The first launch after updating removes them once.
+
 ## 1.1.0 — 2026-11-26
 
 ### Improved

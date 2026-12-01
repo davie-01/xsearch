@@ -42,6 +42,8 @@ public final class NameService: @unchecked Sendable {
     var housekeepingInterval: TimeInterval = 30
     /// Test hook: this many watcher starts fail.
     var failWatcherStarts = 0
+    /// Test hook: off leaves stale device numbers for the reconciler to meet.
+    var remapDevicesAtStart = true
     private var scope = NameScope.default
     /// nil: content indexing disabled.
     private var contentScope: ContentScope?
@@ -437,7 +439,15 @@ public final class NameService: @unchecked Sendable {
             catalog = try FileCatalog(url: directory.appendingPathComponent("catalog.sqlite"))
         }
         self.catalog = catalog
-        if try catalog.meta("catalog_id") == nil { try catalog.setMeta("catalog_id", UUID().uuidString) }
+        if try catalog.meta("catalog_id") == nil {
+            try catalog.setMeta("catalog_id", UUID().uuidString)
+            try catalog.setMeta("orphans_swept", "1")  // nothing to sweep in a new catalog
+        }
+        // Before anything compares inodes: device numbers from the previous boot may now name
+        // another volume. Best effort; a listing corrects any it could not place.
+        if remapDevicesAtStart {
+            do { try catalog.remapDevices() } catch { lastBatchError = "remapDevices: \(error)" }
+        }
         let catalogId = try catalog.meta("catalog_id")!
         state.withLock { $0.catalogId = catalogId }
         let applied = try catalog.consumer(FileCatalog.nameConsumer)
@@ -488,11 +498,13 @@ public final class NameService: @unchecked Sendable {
                 }
             }
         }
+        if try catalog.meta("orphans_swept") != "1" { ops.append((.orphans, "", 0)) }
         // Start watching before scanning: the scan op precedes every event journaled after it.
         let start = since ?? FSEventsWatcher.currentEventId
         try catalog.append(ops, lastEventId: since == nil ? start : nil)
         try catalog.setMeta("fsevents_uuids", uuids)
         try catalog.setMeta("fingerprint", fingerprint)
+        try catalog.setMeta("orphans_swept", "1")
         restartWatcher(since: start)
         process()
     }
@@ -604,8 +616,10 @@ public final class NameService: @unchecked Sendable {
                 let applied = try catalog.consumer(FileCatalog.nameConsumer)
                 let batch = try catalog.journal(after: applied, limit: 2000)
                 guard let last = batch.last else { break }
-                let large = batch.contains { $0.kind != .fsevent || $0.flags != 0 }
-                rescanOps += batch.filter { $0.kind != .fsevent || $0.flags != 0 }.count
+                // The orphan sweep is one query and deletions, not a listing.
+                let isLarge = { (op: JournalOp) in (op.kind != .fsevent && op.kind != .orphans) || op.flags != 0 }
+                let large = batch.contains(where: isLarge)
+                rescanOps += batch.filter(isLarge).count
                 if large { updateStatus { $0.phase = .scanning } }
                 let stop = stopRequested
                 let reconciler = Reconciler(catalog: catalog, context: context, seq: last.jseq, cancelled: { stop.withLock { $0 } }) { [weak self] changes in

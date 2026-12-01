@@ -599,3 +599,105 @@ func pendingByName(_ s: NameService) -> [String: [Int64]] {
     #expect(IndexingMode.balanced.effective(onBattery: true, lowPower: false) == .balanced)
     for m in IndexingMode.allCases { #expect(m.effective(onBattery: false, lowPower: true) == .quiet) }
 }
+
+/// Rows as the catalog holds them: id → (dev, op_seq), live rows only.
+private func catalogRows(_ box: Sandbox) throws -> [Int64: (dev: Int64, opSeq: Int64)] {
+    let db = try SQLite(path: box.data.appendingPathComponent("catalog.sqlite").path)
+    let s = try db.prepare("SELECT id, dev, op_seq FROM files WHERE deleted = 0")
+    var out: [Int64: (dev: Int64, opSeq: Int64)] = [:]
+    while try s.step() { out[s.int(0)] = (s.int(1), s.int(2)) }
+    return out
+}
+
+/// What a restart does to stored rows: every volume gets another device number.
+private func renumberDevices(_ box: Sandbox) throws {
+    let db = try SQLite(path: box.data.appendingPathComponent("catalog.sqlite").path)
+    try db.exec("UPDATE files SET dev = dev + 7")
+}
+
+/// After a restart device numbers change (the data volume was 0x100000e, then 0x100000d). A
+/// rescan then must not take every directory for a new one: that rebuilt the whole catalog
+/// under new ids and queued every content file again.
+@Test(arguments: [true, false])
+func renumberedVolumeKeepsIdsAndContent(remapAtStart: Bool) throws {
+    let box = try Sandbox("renumber-\(remapAtStart)")
+    try box.write("docs/a.txt", "合同")
+    try box.write("docs/sub/b.md", "x")
+    try box.write("other/c.txt", "x")
+    let content = ContentScope(folders: [box.p("docs")])
+    var s = NameService(directory: box.data, home: "/nonexistent-home")
+    s.start(scope: box.scope, content: content)
+    #expect(s.waitUntilIdle())
+    let ids = Dictionary(uniqueKeysWithValues: indexedPaths(s, box).map { p in (p, find(s, (p as NSString).lastPathComponent).first { $0.path == p }!.fileId) })
+    let tasksBefore = Set(s.contentTasks().map { "\($0.task.fileId)/\($0.task.opSeq)" })
+    s.shutdown()
+    let before = try catalogRows(box)
+    let realDev = try #require(before.values.first?.dev)
+
+    try renumberDevices(box)
+    s = NameService(directory: box.data, home: "/nonexistent-home")
+    s.remapDevicesAtStart = remapAtStart
+    s.start(scope: box.scope, content: content)
+    defer { s.shutdown() }
+    #expect(s.waitUntilIdle())
+    s.rescan(box.rootReal)  // what a dropped-events notice after a restart asks for
+    #expect(s.waitUntilIdle())
+
+    #expect(indexedPaths(s, box) == diskPaths(box))
+    for (path, id) in ids { #expect(find(s, (path as NSString).lastPathComponent).first { $0.path == path }?.fileId == id, "\(path)") }
+    let after = try catalogRows(box)
+    #expect(Set(after.keys) == Set(before.keys), "rows replaced")
+    #expect(after.allSatisfy { $0.value.opSeq == before[$0.key]?.opSeq }, "content queued again")
+    #expect(Set(s.contentTasks().map { "\($0.task.fileId)/\($0.task.opSeq)" }) == tasksBefore)
+    // Stored numbers are the current ones again (the root row is not listed by the rescan).
+    let stale = after.filter { $0.value.dev != realDev }
+    #expect(remapAtStart ? stale.isEmpty : stale.count <= 1, "\(stale.count) stale")
+}
+
+/// Rows whose parent is gone (left by older versions) are removed once, with their subtrees.
+@Test func orphanRowsAreSweptOnce() throws {
+    let box = try Sandbox("orphans")
+    try box.write("a/keep.txt")
+    var s = box.service()
+    #expect(s.waitUntilIdle())
+    s.shutdown()
+    do {
+        let db = try SQLite(path: box.data.appendingPathComponent("catalog.sqlite").path)
+        try db.exec("""
+            INSERT INTO files(id, parent_id, name, flags, dev, ino, birth_ns, size, mtime_ns, change_seq)
+              SELECT 900001, 899999, 'Contents', 1, 1, 1, 0, 0, 0, MAX(change_seq) + 1 FROM files;
+            INSERT INTO files(id, parent_id, name, flags, dev, ino, birth_ns, size, mtime_ns, change_seq)
+              SELECT 900002, 900001, 'orphan-info.plist', 0, 1, 2, 0, 0, 0, MAX(change_seq) FROM files;
+            DELETE FROM meta WHERE key = 'orphans_swept';
+            """)
+    }
+    s = box.service()
+    defer { s.shutdown() }
+    #expect(s.waitUntilIdle())
+    let rows = try catalogRows(box)
+    #expect(rows[900001] == nil && rows[900002] == nil)
+    #expect(find(s, "orphan-info").isEmpty)
+    #expect(find(s, "keep").count == 1)
+    #expect(s.rescanOps == 0, "the sweep lists nothing")
+}
+
+/// A directory replaced (new inode) while a listing below it is applied in the same batch:
+/// entries listed inside the old one must not be attached to its deleted row.
+@Test(arguments: 0..<8) func replacedDirectoryLeavesNoOrphans(attempt: Int) throws {
+    let box = try Sandbox("replace-orphan-\(attempt)")
+    for i in 0..<20 { try box.write("a/P/sub/f\(i).txt") }
+    var s = box.service()
+    #expect(s.waitUntilIdle())
+    s.shutdown()
+    // While stopped, so the restart replays both events in one batch.
+    try box.rm("a/P")
+    for i in 0..<20 { try box.write("a/P/sub/g\(i).txt") }
+    usleep(500_000)
+    s = box.service()
+    #expect(eventually(s) { indexedPaths(s, box) == diskPaths(box) })
+    s.rescan(box.p("a"))
+    #expect(s.waitUntilIdle())
+    s.shutdown()
+    let db = try FileCatalog(url: box.data.appendingPathComponent("catalog.sqlite"))
+    #expect(try db.orphanRoots().isEmpty)
+}

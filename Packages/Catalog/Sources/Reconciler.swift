@@ -186,6 +186,8 @@ final class Reconciler {
                 let (row, rowPath) = try catalog.nearest(p, root: root)
                 if rowPath == p { contentDirs.append(row.id) }  // not catalogued: nothing of it to decide
             }
+        case .orphans:
+            for id in try catalog.orphanRoots() { try removeSubtree(id) }
         case .fsevent:
             let path = PathUtil.standardize(op.path)
             if op.flags & (EventFlag.userDropped | EventFlag.kernelDropped | EventFlag.eventIdsWrapped) != 0 {
@@ -420,9 +422,11 @@ final class Reconciler {
             vanished[r.id] = nil
             // A different type, or a directory with another inode under the same name, is a
             // different object (rm -rf + mkdir, or moved away and recreated). Files keep their id
-            // across inode changes: that is an atomic save.
+            // across inode changes: that is an atomic save. The device number is not compared:
+            // it is handed out at mount time and changes across restarts, which once made every
+            // directory look replaced and rebuilt the whole catalog and content index.
             if r.flags.contains(.directory) != e.isDirectory || r.flags.contains(.symlink) != e.isSymlink
-                || (e.isDirectory && (r.ino != e.ino || r.dev != e.dev)) {
+                || (e.isDirectory && r.ino != e.ino) {
                 vanished[r.id] = r
                 vanishedIn[r.id] = job.path
                 pendingNew.append((dir, job.path, e))
@@ -430,10 +434,14 @@ final class Reconciler {
             }
             var flags = e.flags
             if r.flags.contains(.noAccess) { flags.insert(.noAccess) }
-            if r.flags != flags || r.ino != e.ino || r.dev != e.dev || r.size != e.size || r.mtimeNs != e.mtimeNs || r.birthNs != e.birthNs {
+            if r.flags != flags || r.ino != e.ino || r.size != e.size || r.mtimeNs != e.mtimeNs || r.birthNs != e.birthNs {
                 r.flags = flags; r.ino = e.ino; r.dev = e.dev; r.size = e.size; r.mtimeNs = e.mtimeNs; r.birthNs = e.birthNs
                 try catalog.update(r, seq: seq)
                 try wrote(.upsert(FileCatalog.record(r)))
+            } else if r.dev != e.dev {
+                // Same entry on a volume mounted under another number: kept for inode lookups,
+                // nothing to publish or extract again.
+                try catalog.setDevice(r.id, e.dev)
             }
             if descends(e) {
                 if job.recursive { submit(Task(id: r.id, path: p, recursive: true)) }
@@ -523,6 +531,14 @@ final class Reconciler {
                     pendingNew.append((m.parent, m.parentPath, m.entry))
                     continue
                 }
+                // The destination directory was replaced meanwhile (its row evicted with its
+                // subtree): attaching here would leave a live row under a deleted one, which
+                // nothing reaches or ever removes. The replacement's own listing finds the entry.
+                guard try catalog.row(id: m.parent.id) != nil else {
+                    vanished[m.row.id] = m.row
+                    vanishedIn[m.row.id] = try catalog.path(of: m.row.parentId)
+                    continue
+                }
                 if try catalog.isWithin(m.parent.id, m.row.id) { next.append(m); continue }
                 try apply(m, claimed: claimed)
                 progressed = true
@@ -539,6 +555,9 @@ final class Reconciler {
             try chase(m.parent)
         }
         for (parent, parentPath, e) in inserts {
+            // Listed inside a directory that an earlier insert of this round replaced (same
+            // name, new inode): see the moves above.
+            guard try catalog.row(id: parent.id) != nil else { continue }
             try evictOccupant(parent: parent.id, name: e.name, keeping: claimed)
             let r = try catalog.insert(parent: parent.id, name: e.name, e, seq: seq)
             try wrote(.upsert(FileCatalog.record(r)))
