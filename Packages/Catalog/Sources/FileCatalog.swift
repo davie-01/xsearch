@@ -428,9 +428,14 @@ final class FileCatalog {
         while try d.step() { devs.append(d.int(0)) }
         var map: [Int64: Int64] = [:]
         for dev in devs {
-            var rows: [(Int64, Int64)] = []
-            let s = try db.prepare("SELECT id, ino FROM files WHERE dev = ? AND deleted = 0 ORDER BY id DESC LIMIT ?").bind(dev, Int64(samples))
-            while try s.step() { rows.append((s.int(0), s.int(1))) }
+            // Spread over the whole id range: the newest rows alone can all be gone at once (a
+            // folder cleaned while the app was not running, or rows left without a parent),
+            // which once left a volume's number unplaced. Read through the (dev, ino) index.
+            var all: [(Int64, Int64)] = []
+            let s = try db.prepare("SELECT id, ino FROM files WHERE dev = ? AND deleted = 0").bind(dev)
+            while try s.step() { all.append((s.int(0), s.int(1))) }
+            all.sort { $0.0 < $1.0 }
+            let rows = all.count <= samples ? all : (0..<samples).map { all[$0 * (all.count - 1) / (samples - 1)] }
             var votes: [Int64: Int] = [:]
             for (id, ino) in rows {
                 guard let path = try path(of: id), case .success(let e) = DiskLister.stat(path), e.ino == ino else { continue }

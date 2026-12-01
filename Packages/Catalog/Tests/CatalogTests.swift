@@ -701,3 +701,24 @@ func renumberedVolumeKeepsIdsAndContent(remapAtStart: Bool) throws {
     let db = try FileCatalog(url: box.data.appendingPathComponent("catalog.sqlite"))
     #expect(try db.orphanRoots().isEmpty)
 }
+
+/// The newest rows of a volume can all be gone at start (a folder cleaned while the app was not
+/// running): device numbers are still placed from the rows that remain.
+@Test func remapSurvivesNewestRowsGone() throws {
+    let box = try Sandbox("remap-gone")
+    for i in 0..<5 { try box.write("a/keep\(i).txt") }
+    for i in 0..<40 { try box.write("zz/gone\(i).txt") }  // listed last: the highest ids
+    var s = box.service()
+    #expect(s.waitUntilIdle())
+    s.shutdown()
+    let realDev = try #require(try catalogRows(box).values.first?.dev)
+    let keepIds = Set(find(s, "keep").map(\.fileId))
+    try box.rm("zz")
+    try renumberDevices(box)
+    s = box.service()
+    defer { s.shutdown() }
+    #expect(eventually(s) { indexedPaths(s, box) == diskPaths(box) })
+    // Nothing lists a/ again, so only the start-up remap can have set these.
+    let rows = try catalogRows(box)
+    #expect(keepIds.count == 5 && keepIds.allSatisfy { rows[$0]?.dev == realDev })
+}
