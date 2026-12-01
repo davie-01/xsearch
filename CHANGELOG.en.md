@@ -4,6 +4,12 @@
 
 User-facing changes, newest version first. Versions follow `major.minor.patch`.
 
+## 1.1.2 — 2026-12-02
+
+### Improved
+
+- Device numbers are matched more reliably after a restart: only the newest files on each disk used to be checked, and when all of them were gone (say a folder was cleaned while XSearch was not running) that disk was left unmatched, so a moved file could be taken for deleted and recreated and lose its favorite. Files are now checked across the whole history.
+
 ## 1.1.1 — 2026-12-02
 
 ### Improved
