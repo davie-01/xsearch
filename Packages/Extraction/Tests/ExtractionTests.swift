@@ -10,10 +10,19 @@ var workerURL: URL {
     Bundle(for: BundleLocator.self).bundleURL.deletingLastPathComponent().appendingPathComponent("xs-extract")
 }
 
-func tmp(_ name: String) -> String {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xs-extract-\(getpid())")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir.appendingPathComponent(name).path
+/// One test's own directory under the system temporary directory. Tests remove it with
+/// `defer { scratch.remove() }`; deinit is only a fallback (Swift may release a local early).
+final class Scratch {
+    let dir: URL
+
+    init() {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("xs-extract-test-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    func path(_ name: String) -> String { dir.appendingPathComponent(name).path }
+    func remove() { try? FileManager.default.removeItem(at: dir) }
+    deinit { remove() }
 }
 
 /// Three pages: text, blank (no text layer), text.
@@ -39,7 +48,9 @@ struct AnchorJSON: Decodable { var start: Int; var kind: String; var page: Int? 
 struct PageJSON: Decodable { var page: Int; var state: String }
 
 @Test func pdfPagesAnchorsAndStates() throws {
-    let path = tmp("three.pdf")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let path = scratch.path("three.pdf")
     makePDF(path)
     let r = try Extractor.extract(path: path, limits: ExtractionLimits())
     #expect(r.method == "pdfkit")
@@ -57,7 +68,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func docFallsBackToAttributedString() throws {
-    let path = tmp("legacy.doc")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let path = scratch.path("legacy.doc")
     let source = NSAttributedString(string: "旧版 Word 文档\n\n第二段 合同金额 100 万元\n")
     let data = try source.data(from: NSRange(location: 0, length: source.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.docFormat])
     try data.write(to: URL(fileURLWithPath: path))
@@ -71,24 +84,28 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func textDocxAndRefusals() throws {
-    let txt = tmp("notes.md")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let txt = scratch.path("notes.md")
     try "# 会议纪要\n数据共享方案".write(toFile: txt, atomically: true, encoding: .utf8)
     let r = try Extractor.extract(path: txt, limits: ExtractionLimits())
     #expect(r.method == "text/utf-8" && r.state == "complete")
     let docx = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../Tests/Fixtures/m0/structure.docx").standardized.path
     let d = try Extractor.extract(path: docx, limits: ExtractionLimits())
     #expect(d.method == "docx" && !d.text.isEmpty && d.anchorsJSON.contains("paragraph"))
-    #expect(throws: ExtractionError.unsupported("png")) { try Extractor.extract(path: tmp("a.png"), limits: ExtractionLimits()) }
-    let pdf = tmp("big.pdf")
+    #expect(throws: ExtractionError.unsupported("png")) { try Extractor.extract(path: scratch.path("a.png"), limits: ExtractionLimits()) }
+    let pdf = scratch.path("big.pdf")
     makePDF(pdf)
     #expect(throws: ExtractionError.tooLarge(10)) { try Extractor.extract(path: pdf, limits: ExtractionLimits(maxFileBytes: 10)) }
 }
 
 @Test func workerExtractsAndSurvivesHangsAndCrashes() throws {
+    let scratch = Scratch()
+    defer { scratch.remove() }
     #expect(FileManager.default.isExecutableFile(atPath: workerURL.path), "\(workerURL.path)")
     let worker = ExtractionWorker(executable: workerURL, environment: ["XS_EXTRACT_FAULTS": "1"])
     defer { worker.stop() }
-    let txt = tmp("w.txt")
+    let txt = scratch.path("w.txt")
     try "工作进程 提取 测试".write(toFile: txt, atomically: true, encoding: .utf8)
     guard case .extracted(let r) = worker.extract(path: txt, limits: ExtractionLimits(), timeout: 10) else { Issue.record("no result"); return }
     #expect(r.text == "工作进程 提取 测试")
@@ -104,7 +121,7 @@ struct PageJSON: Decodable { var page: Int; var state: String }
     #expect(worker.extract(path: txt, limits: ExtractionLimits(), timeout: 10, fault: "crash") == .crashed)
 
     // Errors for a single file don't kill the worker; next requests restart it as needed.
-    #expect(worker.extract(path: tmp("missing.pdf"), limits: ExtractionLimits(), timeout: 10) != .crashed)
+    #expect(worker.extract(path: scratch.path("missing.pdf"), limits: ExtractionLimits(), timeout: 10) != .crashed)
     guard case .extracted = worker.extract(path: txt, limits: ExtractionLimits(), timeout: 10) else { Issue.record("not restarted"); return }
     #expect(worker.restarts == 2)
 
@@ -118,13 +135,13 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func slidesDispatchThroughRust() throws {
-    let dir = tmp("deck")
-    try? FileManager.default.removeItem(atPath: dir)
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let dir = scratch.path("deck")
     try FileManager.default.createDirectory(atPath: dir + "/ppt/slides", withIntermediateDirectories: true)
     let slide = #"<p:sld xmlns:p="p" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>季度汇报 预算</a:t></a:r></a:p></p:sld>"#
     try slide.write(toFile: dir + "/ppt/slides/slide1.xml", atomically: true, encoding: .utf8)
-    let pptx = tmp("deck.pptx")
-    try? FileManager.default.removeItem(atPath: pptx)
+    let pptx = scratch.path("deck.pptx")
     let zip = Process()
     zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
     zip.currentDirectoryURL = URL(fileURLWithPath: dir)
@@ -138,13 +155,15 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func rtfAndHtmlDispatch() throws {
-    let rtf = tmp("memo.rtf")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let rtf = scratch.path("memo.rtf")
     let source = NSAttributedString(string: "备忘录\n\n合同金额 100 万元\n")
     let data = try source.data(from: NSRange(location: 0, length: source.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
     try data.write(to: URL(fileURLWithPath: rtf))
     let r = try Extractor.extract(path: rtf, limits: ExtractionLimits())
     #expect(r.method == "rtf" && r.text.contains("合同金额 100 万元") && r.anchorsJSON.contains("paragraph"))
-    let html = tmp("page.HTML")
+    let html = scratch.path("page.HTML")
     try "<html><script>var a=1</script><body><h1>标题</h1><p>正文 &amp; 附件</p></body></html>".write(toFile: html, atomically: true, encoding: .utf8)
     let h = try Extractor.extract(path: html, limits: ExtractionLimits())
     #expect(h.method == "html/utf-8" && h.text == "标题\n正文 & 附件\n")
@@ -152,15 +171,15 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func archiveMembersGoThroughTheirExtractors() throws {
-    let dir = tmp("pack")
-    try? FileManager.default.removeItem(atPath: dir)
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let dir = scratch.path("pack")
     try FileManager.default.createDirectory(atPath: dir + "/资料", withIntermediateDirectories: true)
     let docx = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../Tests/Fixtures/m0/structure.docx").standardized.path
     try FileManager.default.copyItem(atPath: docx, toPath: dir + "/资料/结构.docx")
     try "包内文本 合同编号 HT-01\n".write(toFile: dir + "/说明.txt", atomically: true, encoding: .utf8)
     try "ignored".write(toFile: dir + "/图.png", atomically: true, encoding: .utf8)
-    let zipPath = tmp("pack.zip")
-    try? FileManager.default.removeItem(atPath: zipPath)
+    let zipPath = scratch.path("pack.zip")
     let zip = Process()
     zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
     zip.currentDirectoryURL = URL(fileURLWithPath: dir)
@@ -178,9 +197,10 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func archiveWithIncompleteMemberIsPartial() throws {
-    let dir = tmp("incomplete-\(UUID().uuidString)")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let dir = scratch.path("incomplete")
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(atPath: dir) }
     try "完整的文本".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
     makePDF(dir + "/scan.pdf")  // has a page without a text layer
     let zipPath = dir + "/pack.zip"
@@ -197,7 +217,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func cancelThenStopNeverHangs() throws {
-    let txt = tmp("cancel.txt")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let txt = scratch.path("cancel.txt")
     try "x".write(toFile: txt, atomically: true, encoding: .utf8)
     let start = Date()
     for i in 0..<60 {
@@ -213,7 +235,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func workerOverItsMemoryLimitIsKilled() throws {
-    let txt = tmp("hog.txt")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let txt = scratch.path("hog.txt")
     try "x".write(toFile: txt, atomically: true, encoding: .utf8)
     let worker = ExtractionWorker(executable: workerURL, environment: ["XS_EXTRACT_FAULTS": "1"])
     defer { worker.stop() }
@@ -223,9 +247,11 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func everyKindRespectsTheTextBudget() throws {
+    let scratch = Scratch()
+    defer { scratch.remove() }
     let limits = ExtractionLimits(maxFileBytes: 1 << 20, maxUnpackedBytes: 40)
     // Plain RTF, more text than the budget; 中 is three bytes, so the cut lands inside a character.
-    let rtf = tmp("budget-\(UUID().uuidString).rtf")
+    let rtf = scratch.path("budget.rtf")
     let long = NSAttributedString(string: String(repeating: "中文段落内容\n", count: 50))
     try long.rtf(from: NSRange(location: 0, length: long.length))!.write(to: URL(fileURLWithPath: rtf))
     let r = try Extractor.extract(path: rtf, limits: limits)
@@ -234,7 +260,7 @@ struct PageJSON: Decodable { var page: Int; var state: String }
     let anchors = try JSONSerialization.jsonObject(with: Data(r.anchorsJSON.utf8)) as! [[String: Any]]
     #expect(anchors.allSatisfy { ($0["start"] as! Int) < r.text.unicodeScalars.count })
     // PDF: stops between pages.
-    let pdf = tmp("budget-\(UUID().uuidString).pdf")
+    let pdf = scratch.path("budget.pdf")
     makePDF(pdf)
     let p = try Extractor.extract(path: pdf, limits: ExtractionLimits(maxFileBytes: 1 << 20, maxUnpackedBytes: 10))
     #expect(p.text.utf8.count <= 10 && p.state == "partial")
@@ -259,7 +285,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 
 /// Opening an archive member unpacks it in the worker process, not in the caller.
 @Test func workerUnpacksOneArchiveMember() throws {
-    let dir = tmp("member-zip-\(UUID().uuidString)")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let dir = scratch.path("member-zip")
     try FileManager.default.createDirectory(atPath: dir + "/docs", withIntermediateDirectories: true)
     try "成员 内容".write(toFile: dir + "/docs/note.txt", atomically: true, encoding: .utf8)
     let zip = Process()
@@ -283,8 +311,10 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func openDocumentTextDispatchesToItsParser() throws {
+    let scratch = Scratch()
+    defer { scratch.remove() }
     // AppKit writes real OpenDocument text: what LibreOffice and Pages produce.
-    let path = tmp("plan.odt")
+    let path = scratch.path("plan.odt")
     let source = NSAttributedString(string: "项目计划\n\n第二段 验收标准 支付条件\n")
     let data = try source.data(from: NSRange(location: 0, length: source.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.openDocument])
     try data.write(to: URL(fileURLWithPath: path))
@@ -296,7 +326,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func emailDispatchesThroughRust() throws {
-    let path = tmp("weekly.eml")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let path = scratch.path("weekly.eml")
     try "Subject: 周报\r\nFrom: a@example.com\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n本周完成验收。\r\n".write(toFile: path, atomically: true, encoding: .utf8)
     #expect(ExtractionKind.of(path: path) == .email && ExtractionKind.of(path: "x.EMLX") == .email)
     let r = try Extractor.extract(path: path, limits: ExtractionLimits())
@@ -305,7 +337,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func xmindDispatchesThroughRust() throws {
-    let dir = tmp("xmind-\(UUID().uuidString)")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let dir = scratch.path("xmind")
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     try #"[{"id":"s","title":"画布 1","rootTopic":{"id":"r","title":"验收","children":{"attached":[{"id":"a","title":"支付条件"}]}}}]"#
         .write(toFile: dir + "/content.json", atomically: true, encoding: .utf8)
@@ -322,7 +356,9 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func fictionBookSharesTheEbookType() throws {
-    let path = tmp("novel.fb2")
+    let scratch = Scratch()
+    defer { scratch.remove() }
+    let path = scratch.path("novel.fb2")
     try #"<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><body><section><title><p>第一章</p></title><p>出发</p></section></body></FictionBook>"#
         .write(toFile: path, atomically: true, encoding: .utf8)
     #expect(ExtractionKind.of(path: path) == .ebook)
@@ -332,8 +368,10 @@ struct PageJSON: Decodable { var page: Int; var state: String }
 }
 
 @Test func contentDecidesOverAMisleadingExtension() throws {
+    let scratch = Scratch()
+    defer { scratch.remove() }
     func check(_ name: String, _ data: Data, method: String, contains text: String, kind: ExtractionKind) throws {
-        let path = tmp(name)
+        let path = scratch.path(name)
         try data.write(to: URL(fileURLWithPath: path))
         let r = try Extractor.extract(path: path, limits: ExtractionLimits())
         #expect(r.method == method, "\(name): \(r.method)")
