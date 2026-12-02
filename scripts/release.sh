@@ -7,7 +7,8 @@
 # 3. signs it with the EdDSA key in the login Keychain (account "xsearch") and writes
 #    appcast.xml covering every release kept in work/releases/.
 # 4. points every older DMG in the appcast back at its own release (generate_appcast gives
-#    them the new prefix, where they don't exist) and lists the files to upload, deltas included.
+#    them the new prefix, where they don't exist) and lists the files to upload. No delta updates
+#    are built: every update downloads the full DMG.
 # The app is built slim (shared Rust library, stripped binaries); build-app.sh fails otherwise.
 # Then commit the version change, tag it v<version>, and run scripts/source-archive.sh <version>
 # for the corresponding source. Upload the listed files and work/source/XSearch-<version>-source.tar.gz
@@ -28,7 +29,7 @@ XS_FEED_URL="$feed" XS_SOURCE_URL="${XS_SOURCE_URL:-${prefix}XSearch-$version-so
 out="${XS_RELEASE_DIR:-work/releases}"
 mkdir -p "$out"
 cp "target/XSearch-$version.dmg" "$out/"
-.tools/sparkle-2.10.0/bin/generate_appcast --account xsearch --download-url-prefix "$prefix" -o "$out/appcast.xml" "$out"
+.tools/sparkle-2.10.0/bin/generate_appcast --account xsearch --maximum-deltas 0 --download-url-prefix "$prefix" -o "$out/appcast.xml" "$out"
 # Older DMGs live in their own releases: <prefix with v$version>XSearch-<old>.dmg → v<old>.
 # The feed itself is not signed (each enclosure carries its own EdDSA signature), so this is safe.
 python3 -I - "$out/appcast.xml" "$prefix" "$version" <<'PY'
@@ -39,10 +40,11 @@ def own(m):
     old = m.group(1)
     return prefix.replace("v" + version, "v" + old) + "XSearch-" + old + ".dmg"
 xml = re.sub(re.escape(prefix) + r"XSearch-([0-9][0-9.]*)\.dmg", lambda m: m.group(0) if m.group(1) == version else own(m), xml)
+# Releases ship no delta updates; drop the ones older entries still carry from earlier feeds.
+xml = re.sub(r"\s*<sparkle:deltas>.*?</sparkle:deltas>", "", xml, flags=re.S)
 open(path, "w").write(xml)
 PY
 uploads=("$out/XSearch-$version.dmg" "$out/appcast.xml")
-for f in $(grep -o "${prefix}[^\"]*\.delta" "$out/appcast.xml" | sed "s|^$prefix||" | sort -u); do uploads+=("$out/$f"); done
 echo "Release files (feed: $feed):"
 printf '  %s\n' "${uploads[@]}"
 echo "Next: commit, tag v$version, bash scripts/source-archive.sh $version, then upload the files above and the source archive"

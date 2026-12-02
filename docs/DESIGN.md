@@ -228,6 +228,6 @@ git push origin main v0.2.0
 bash scripts/source-archive.sh 0.2.0
 ```
 
-随后在 GitHub 新建 `v0.2.0` Release 并标为 Latest，上传 `release.sh` 最后列出的文件（DMG、`appcast.xml`，以及从旧版本升级用的 `.delta` 增量包），以及 `work/source/` 中的源码包。
+随后在 GitHub 新建 `v0.2.0` Release 并标为 Latest，上传 `release.sh` 最后列出的文件（DMG 和 `appcast.xml`；不生成 `.delta` 增量包，每次更新都下载完整 DMG），以及 `work/source/` 中的源码包。
 
-该脚本从登录钥匙串的 `xsearch` 账户读取 EdDSA 私钥，生成带更新签名的 appcast。应用内的公钥（`App/Resources/sparkle-public-key.txt`）必须与发布密钥配对，私钥仅供维护者保管。更新源默认指向 Latest Release 中的 `appcast.xml`。发布前核对 XML 中每个归档和增量附件的 URL、版本和签名，再用上一版实测更新。`work/releases/` 保留历次 DMG，`generate_appcast` 才能生成增量包；它会给旧版本的 DMG 也套上当前标签的下载前缀，`release.sh` 会自动把这些地址改回各自的 `v<旧版本>`（appcast 本身不签名，每个附件单独带 EdDSA 签名，所以改地址不影响校验）。公证需要 Developer ID Application 证书：用 `xcrun notarytool store-credentials <名称>` 保存凭据后，设置 `XS_NOTARY_PROFILE=<名称>` 与对应的 `XS_SIGN_IDENTITY`，脚本会以安全时间戳签名，并在打包后提交公证、装订票据。未设置时跳过公证。[Sparkle 发布文档](https://sparkle-project.org/documentation/publishing/)
+该脚本从登录钥匙串的 `xsearch` 账户读取 EdDSA 私钥，生成带更新签名的 appcast。应用内的公钥（`App/Resources/sparkle-public-key.txt`）必须与发布密钥配对，私钥仅供维护者保管。更新源默认指向 Latest Release 中的 `appcast.xml`。发布前核对 XML 中每个归档的 URL、版本和签名，再用上一版实测更新。`work/releases/` 保留历次 DMG，让 appcast 列出各个版本；`generate_appcast` 会给旧版本的 DMG 也套上当前标签的下载前缀，`release.sh` 会自动把这些地址改回各自的 `v<旧版本>`（appcast 本身不签名，每个附件单独带 EdDSA 签名，所以改地址不影响校验）。公证需要 Developer ID Application 证书：用 `xcrun notarytool store-credentials <名称>` 保存凭据后，设置 `XS_NOTARY_PROFILE=<名称>` 与对应的 `XS_SIGN_IDENTITY`，脚本会以安全时间戳签名，并在打包后提交公证、装订票据。未设置时跳过公证。[Sparkle 发布文档](https://sparkle-project.org/documentation/publishing/)
