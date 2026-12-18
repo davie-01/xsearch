@@ -648,17 +648,24 @@ final class Reconciler {
             dirPaths[id] = p
             return p
         }
-        var touched = contentTouched
-        for d in movedDirs { touched.formUnion(try catalog.descendantFiles(of: d)) }
-        if refreshAllContent { touched.formUnion(try catalog.contentCandidates()) }
-        for d in contentDirs { touched.formUnion(try catalog.descendantFiles(of: d)) }
-        touched.subtract(contentRemoved)
+        // Changed: the row or its path changed, so an eligible file is extracted again.
+        var changed = contentTouched
+        for d in movedDirs { changed.formUnion(try catalog.descendantFiles(of: d)) }
+        // Decided again only (a scope or rule change): a file already in the content index that
+        // stays eligible keeps its op_seq and needs no task. Re-queuing them made a change to
+        // the name exclusions read and hash every content file again.
+        var redecide = Set<Int64>()
+        if refreshAllContent { redecide.formUnion(try catalog.contentCandidates()) }
+        for d in contentDirs { redecide.formUnion(try catalog.descendantFiles(of: d)) }
+        redecide.subtract(changed)
+        let touched = changed.union(redecide).subtracting(contentRemoved)
         for id in touched {
             guard let info = try catalog.contentInfo(id), !info.deleted, !info.flags.contains(.directory) else { continue }
             var eligible = false
             if let rules = ctx.content, ContentType.of(name: info.name) != nil, info.parentId != 0, let dir = try dirPath(info.parentId) {
                 eligible = rules.eligible(path: childPath(dir, info.name), name: info.name, isDirectory: false)
             }
+            if eligible && info.inContent && redecide.contains(id) { continue }
             if eligible {
                 counter += 1
                 try catalog.setContent(id, inContent: true, opSeq: counter)

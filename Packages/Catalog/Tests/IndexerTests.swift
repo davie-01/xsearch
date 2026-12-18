@@ -696,6 +696,37 @@ private func contentFileId(_ p: Pipeline, _ name: String) -> Int64? {
     #expect(fp.contains("never-matches-"))
 }
 
+@Test func nameRuleChangeLeavesIndexedContentAlone() throws {
+    let p = try Pipeline("rule-content")
+    defer { p.stop() }
+    try p.box.write("docs/a.txt", "保留 upsilon1")
+    try p.box.write("docs/b.md", "保留 upsilon2")
+    try p.box.write("elsewhere/c.txt", "别处 upsilon3")
+    try p.start()
+    #expect(p.settle())
+    let c = try FileCatalog(url: p.box.data.appendingPathComponent("catalog.sqlite"))
+    let before = try c.opSeqCounter()
+    // A name exclusion outside the content folder: the content files stay as they are.
+    var scope = p.box.scope
+    scope.excludes.append(p.box.p("elsewhere"))
+    let passes = p.names.fullScopePasses
+    p.names.setScope(scope)
+    #expect(p.names.waitUntilIdle())
+    #expect(p.names.fullScopePasses == passes + 1)
+    #expect(try c.opSeqCounter() == before, "no content file queued again")
+    #expect(p.names.contentTasks().isEmpty)
+    // A content rule that keeps every file: decided from the catalog, nothing queued either.
+    p.names.setContentScope(ContentScope(folders: [p.box.p("docs")], excludes: ["never-matches"]))
+    #expect(p.names.waitUntilIdle())
+    #expect(try c.opSeqCounter() == before)
+    // Real changes still reach the index.
+    try p.box.write("docs/a.txt", "修改 upsilon4")
+    #expect(p.until { try p.search("upsilon4") == ["a.txt"] })
+    p.names.setContentScope(ContentScope(folders: [p.box.p("docs")], excludes: ["*.md"]))
+    #expect(p.until { try p.search("upsilon2").isEmpty })
+    #expect(try p.search("upsilon4") == ["a.txt"])
+}
+
 @Test func favoritesForgetIdsOfAnotherCatalog() throws {
     let box = try Sandbox("usage-catalog")
     let usage = try UsageStore(directory: box.data)
