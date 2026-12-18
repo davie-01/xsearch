@@ -4,6 +4,13 @@
 
 User-facing changes, newest version first. Versions follow `major.minor.patch`.
 
+## 1.1.3 — 2026-12-18
+
+### Improved
+
+- Changing the file-name exclusions (say removing `~/Library` to find WeChat files by name) no longer queues every indexed file for the content index again: each content file used to be read and checked once more, which looked like the whole content index being rebuilt. Only files that were added, changed, moved or left the scope are processed now. Changing the content index's exclusions or file types likewise touches only the files concerned.
+- In-app updates download the full installer; delta update packages are no longer used.
+
 ## 1.1.2 — 2026-12-02
 
 ### Improved
