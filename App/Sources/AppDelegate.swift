@@ -198,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if env["XS_CHECK_UPDATES"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { Updater.shared.checkForUpdates() }
         }
-        hotKey = HotKey { [weak self] in self?.launcher.toggle() }
+        hotKey = HotKey { [weak self] time in self?.hotKeyPressed(at: time) }
         registerHotKey(Preferences.shared.hotKey)
         if env["XS_ONBOARDING"] == "1" || (!Preferences.shared.onboarded && fresh) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.showOnboarding() }
@@ -346,9 +346,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true {
-            // Attached only while it shows, so a left click never opens it.
-            statusItem.menu = statusMenu
-            statusItem.button?.performClick(nil)
+            // Opened once the button's own mouse tracking has ended. Opened from inside it, the
+            // menu took the mouse-up the button was waiting for: the main thread stayed in that
+            // tracking loop after the menu closed, and the hot key and quit went unanswered
+            // until the next click on the icon.
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // Attached only while it shows, so a left click never opens it.
+                    self.statusItem.menu = self.statusMenu
+                    self.statusItem.button?.performClick(nil)
+                }
+            }
         } else {
             launcher.toggle()
         }
@@ -359,11 +368,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         beginViewing(.menu)
         indexer?.refresh()
         statusChanged()
+        if menu === statusMenu { statusMenuOpen = (ProcessInfo.processInfo.systemUptime, nil) }
     }
 
     func menuDidClose(_ menu: NSMenu) {
         endViewing(.menu)
-        if menu === statusMenu { statusItem.menu = nil }
+        if menu === statusMenu {
+            statusItem.menu = nil
+            statusMenuOpen?.closed = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    /// When the status menu last opened and closed (system uptime, like event times).
+    private var statusMenuOpen: (opened: TimeInterval, closed: TimeInterval?)?
+
+    /// The hot key is not handled while the status menu is open: its event waits in the queue
+    /// (the menu's tracking loop leaves it there) and used to open the launcher once the menu
+    /// was dismissed with Esc or a click elsewhere. Pressed while the menu showed, it is dropped.
+    private func hotKeyPressed(at time: TimeInterval) {
+        if let open = statusMenuOpen, time >= open.opened, time <= (open.closed ?? .infinity) { return }
+        launcher.toggle()
     }
 
     /// Status is pushed, not polled: the name index's from this process (`onStatus`), the

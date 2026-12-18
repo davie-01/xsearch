@@ -58,17 +58,25 @@ final class HotKey {
 
     private var ref: EventHotKeyRef?
     private var handler: EventHandlerRef?
-    private let action: () -> Void
+    /// Called with the time the key was pressed (system uptime, like `NSEvent.timestamp`).
+    private let action: (TimeInterval) -> Void
     private(set) var combo: Combo?
 
-    init(action: @escaping () -> Void) {
+    init(action: @escaping (TimeInterval) -> Void) {
         self.action = action
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let me = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, ctx in
             guard let ctx else { return noErr }
             let hotKey = Unmanaged<HotKey>.fromOpaque(ctx).takeUnretainedValue()
-            MainActor.assumeIsolated { hotKey.action() }
+            MainActor.assumeIsolated {
+                // The earlier of the Carbon event's time and the system-defined NSEvent it came in
+                // as (the window server's key time): handled late (after a menu), it still says
+                // when the key was pressed.
+                var time = event.map(GetEventTime) ?? ProcessInfo.processInfo.systemUptime
+                if let e = NSApp.currentEvent, e.type == .systemDefined, e.subtype.rawValue == 6 { time = min(time, e.timestamp) }
+                hotKey.action(time)
+            }
             return noErr
         }, 1, &spec, me, &handler)
     }
