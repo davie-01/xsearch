@@ -4,6 +4,13 @@
 
 User-facing changes, newest version first. Versions follow `major.minor.patch`.
 
+## 1.1.4 — 2026-12-18
+
+### Improved
+
+- Fixed the shortcut (⌥Space by default) not working, and XSearch not quitting, after the menu bar icon's menu was opened with a right click: the app kept waiting for that right click to be released and only recovered on the next click on the icon. The right-click menu now appears when the mouse button is released.
+- The shortcut does nothing while the menu bar menu is open, and no longer opens the search box once the menu is closed (dismissing the menu with Esc or a click elsewhere used to make it appear). Press the shortcut again after closing the menu.
+
 ## 1.1.3 — 2026-12-18
 
 ### Improved
